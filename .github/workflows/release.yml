@@ -55,7 +55,7 @@ jobs:
             asset: windows-x86_64
             bin: ics.exe
             archive: zip
-          - os: macos-14
+          - os: macos-latest
             asset: macos-arm64
             bin: ics
             archive: tar.gz
