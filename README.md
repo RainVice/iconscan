@@ -295,3 +295,15 @@ iconscan/
 cargo test
 cargo build --release
 ```
+
+## 自动打包发布（GitHub Releases）
+
+仓库已配置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，支持自动跑测试并构建 **Windows (`x86_64`) + macOS (`arm64`) + Linux (`x86_64`)** 三个平台的压缩包与 `SHA256SUMS.txt`，自动创建或更新 GitHub Release：
+
+```bash
+# 推送 v* 标签即可自动触发构建与发版
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+也可以在 GitHub 仓库的 **Actions → Release → Run workflow** 中手动触发发版。

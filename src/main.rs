@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use serde::Serialize;
@@ -69,7 +69,7 @@ fn install_cancel_handler(cancel: Arc<AtomicBool>) {
     }
     unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
         if let Some(flag) = GLOBAL_CANCEL.get() {
-            flag.store(true, Ordering::SeqCst);
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
             1
         } else {
             0
