@@ -23,16 +23,45 @@
 
 ## 快速开始
 
-### 1. 从源码构建
+### 1. 一键安装（推荐，无需 Rust 环境）
 
-需要 Rust 工具链（Edition 2024）。本项目全部使用纯 Rust 依赖，**Windows 下无需安装 Visual Studio C++ Build Tools 或 MSYS2**，直接使用 `x86_64-pc-windows-gnu` 工具链即可编译：
+脚本会自动从 [GitHub Releases](https://github.com/RainVice/iconscan/releases) 下载对应平台的预编译单文件、校验 `SHA256SUMS.txt` 并配置好命令路径（**无需管理员权限**，重跑即可升级）：
+
+**Windows (x86_64, PowerShell)**：
+
+```powershell
+# 安装 / 升级（默认装到 %LOCALAPPDATA%\ics\bin\ics.exe 并加入用户 PATH）
+irm https://raw.githubusercontent.com/RainVice/iconscan/main/install.ps1 | iex
+
+# 卸载（自动清理安装目录、用户 PATH 与临时缓存）
+$env:ICS_UNINSTALL="1"; irm https://raw.githubusercontent.com/RainVice/iconscan/main/install.ps1 | iex
+```
+
+**macOS (Apple Silicon) / Linux (x86_64)**：
+
+```bash
+# 安装 / 升级（默认装到 ~/.local/bin/ics）
+curl -fsSL https://raw.githubusercontent.com/RainVice/iconscan/main/install.sh | sh
+
+# 卸载（自动清理二进制、数据目录与临时缓存）
+curl -fsSL https://raw.githubusercontent.com/RainVice/iconscan/main/install.sh | sh -s -- --uninstall
+```
+
+> 可选环境变量：
+> - `ICS_VERSION=v0.1.0`：安装指定版本（默认拉取最新 Release）。
+> - `ICS_DOWNLOAD_BASE=<镜像前缀>`：替换 Release 下载地址前缀（例如国内镜像加速）。
+> - Windows 也可直接从 Releases 页手动下载 `ics-v*-windows-x86_64.zip`，解压 `ics.exe` 到任意 `PATH` 目录即可使用。
+
+### 2. 从源码构建（可选）
+
+如果希望自行编译，需要 Rust 工具链（Edition 2024）。本项目全部使用纯 Rust 依赖，**Windows 下无需安装 Visual Studio C++ Build Tools 或 MSYS2**，直接使用 `x86_64-pc-windows-gnu` 工具链即可编译：
 
 ```powershell
 # Windows 若尚未安装 Rust，可用精简 GNU 工具链（免 MSVC）
 rustup-init.exe -y --default-host x86_64-pc-windows-gnu --profile minimal
 ```
 
-克隆并构建：
+克隆并构建（或直接 `cargo install --git https://github.com/RainVice/iconscan.git`）：
 
 ```bash
 git clone https://github.com/RainVice/iconscan.git
@@ -41,9 +70,9 @@ cargo test
 cargo build --release
 ```
 
-编译产物位于 `target/release/ics.exe`（macOS / Linux 为 `target/release/ics`），将其放到任意 `PATH` 目录即可全局使用 `ics` 命令；也可执行 `cargo install --path .` 直接安装到 Cargo `bin` 目录。
+编译产物位于 `target/release/ics.exe`（macOS / Linux 为 `target/release/ics`）。
 
-### 2. 一条命令查重
+### 3. 一条命令查重
 
 ```bash
 # 在项目根目录自动探测资源目录并查重单张图片（默认输出 JSON）
