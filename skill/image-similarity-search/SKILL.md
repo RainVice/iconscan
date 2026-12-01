@@ -3,9 +3,7 @@ name: image-similarity-search
 description: 使用本地 `ics`（iconscan）命令行工具搜索当前项目中的重复或视觉相似图片资源。用户要求查重图片、搜索相似图标或判断项目中是否已有相似素材时使用。
 ---
 
-# 项目图片相似度搜索（CLI 版 `ics`）
-
-通过独立本地 CLI `ics` 直接在当前项目目录中搜索相似图片资源，无需打开 JetBrains IDE 或启动 MCP 服务。`ics` 默认输出紧凑 JSON 且不返回图片或 Base64；需要视觉确认时，直接读取少量最相关的本地结果文件。
+# 项目图片相似度搜索
 
 ## 搜索流程
 
@@ -14,7 +12,7 @@ description: 使用本地 `ics`（iconscan）命令行工具搜索当前项目�
    ```bash
    ics search --project <工作区根目录> --query <图片绝对路径>
    ```
-   - 默认 `--max-results 5`，五项阈值（`--fast-hash`、`--visual`、`--gradient`、`--edge`、`--structural`）默认均为 `0.75`。
+   - 默认输出紧凑 JSON，`--max-results 5`，五项阈值（`--fast-hash`、`--visual`、`--gradient`、`--edge`、`--structural`）默认均为 `0.75`。
    - `0` 表示关闭该项过滤，所有非零阈值按 AND 关系生效；只有用户要求或首次搜索结果需要放宽/收紧时才显式覆盖。
 3. 一次需要查重多张图片或一个目录时，优先复用单遍扫描：
    ```bash
