@@ -1,6 +1,6 @@
 [package]
 name = "iconscan"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast local image & icon similarity search CLI for projects and AI agents"
 readme = "README.md"

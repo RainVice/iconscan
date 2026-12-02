@@ -3,18 +3,18 @@ use std::cell::RefCell;
 const SCALE_WEIGHTS: [f64; 5] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
 const WINDOW_SIZE: usize = 8;
 const MIN_DOWNSAMPLE_SIZE: usize = 16;
+const MAX_I32_INTEGRAL_SIZE: usize = 180;
 const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
 const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
 const EPSILON: f64 = 1e-9;
 
 thread_local! {
-    static PRODUCT_WORKSPACE: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+    static PRODUCT_WORKSPACE: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 预计算后的多尺度 SSIM 金字塔及各层积分图。
+/// 预计算后的多尺度 SSIM 金字塔及各层积分图（128px 下最大累积平方和 ~1.06e9 < i32::MAX，使用 i32 减半内存与带宽）。
 #[derive(Debug, Clone)]
 pub struct PreparedSsimImage {
-    original: Vec<u8>,
     size: usize,
     scales: Vec<PreparedScale>,
 }
@@ -24,8 +24,8 @@ struct PreparedScale {
     pixels: Vec<u8>,
     size: usize,
     stride: usize,
-    sum: Vec<i64>,
-    square: Vec<i64>,
+    sum: Vec<i32>,
+    square: Vec<i32>,
     positions: Vec<usize>,
     window: usize,
 }
@@ -33,30 +33,37 @@ struct PreparedScale {
 /// 纯 Rust 五尺度积分图 MS-SSIM，与 Kotlin 版 MultiScaleStructuralSimilarity 算法严格对齐。
 pub fn prepare_ssim(pixels: &[u8], size: usize) -> PreparedSsimImage {
     assert_eq!(pixels.len(), size * size);
+    assert!(
+        size <= MAX_I32_INTEGRAL_SIZE,
+        "prepare_ssim requires size <= {MAX_I32_INTEGRAL_SIZE} for i32 integral tables"
+    );
     let mut scales = Vec::with_capacity(SCALE_WEIGHTS.len());
     let mut current_pixels = pixels.to_vec();
     let mut current_size = size;
 
     for scale_idx in 0..SCALE_WEIGHTS.len() {
-        scales.push(prepare_scale(&current_pixels, current_size));
-        if scale_idx + 1 == SCALE_WEIGHTS.len() || current_size < MIN_DOWNSAMPLE_SIZE {
-            break;
+        let next = if scale_idx + 1 == SCALE_WEIGHTS.len() || current_size < MIN_DOWNSAMPLE_SIZE {
+            None
+        } else {
+            Some((downsample(&current_pixels, current_size), current_size / 2))
+        };
+        scales.push(prepare_scale(current_pixels, current_size));
+        match next {
+            Some((downsampled, next_size)) => {
+                current_pixels = downsampled;
+                current_size = next_size;
+            }
+            None => break,
         }
-        current_pixels = downsample(&current_pixels, current_size);
-        current_size /= 2;
     }
 
-    PreparedSsimImage {
-        original: pixels.to_vec(),
-        size,
-        scales,
-    }
+    PreparedSsimImage { size, scales }
 }
 
 pub fn compare_ssim(first: &PreparedSsimImage, second: &PreparedSsimImage) -> f64 {
     assert_eq!(first.size, second.size);
     assert_eq!(first.scales.len(), second.scales.len());
-    if first.original == second.original {
+    if first.scales[0].pixels == second.scales[0].pixels {
         return 1.0;
     }
 
@@ -71,29 +78,30 @@ pub fn compare_ssim(first: &PreparedSsimImage, second: &PreparedSsimImage) -> f6
     (weighted_log / used_weight).exp().clamp(0.0, 1.0)
 }
 
-fn prepare_scale(pixels: &[u8], size: usize) -> PreparedScale {
+fn prepare_scale(pixels: Vec<u8>, size: usize) -> PreparedScale {
     let stride = size + 1;
-    let mut sum = vec![0i64; stride * stride];
-    let mut square = vec![0i64; stride * stride];
+    let mut sum = vec![0i32; stride * stride];
+    let mut square = vec![0i32; stride * stride];
 
     for y in 1..=size {
-        let mut row_sum = 0i64;
-        let mut row_sq = 0i64;
+        let mut row_sum = 0i32;
+        let mut row_sq = 0i32;
+        let src_row = (y - 1) * size;
+        let dst_row = y * stride;
+        let above_row = (y - 1) * stride;
         for x in 1..=size {
-            let value = pixels[(y - 1) * size + (x - 1)] as i64;
+            let value = pixels[src_row + (x - 1)] as i32;
             row_sum += value;
             row_sq += value * value;
-            let idx = y * stride + x;
-            let above = idx - stride;
-            sum[idx] = sum[above] + row_sum;
-            square[idx] = square[above] + row_sq;
+            sum[dst_row + x] = sum[above_row + x] + row_sum;
+            square[dst_row + x] = square[above_row + x] + row_sq;
         }
     }
 
     let window = WINDOW_SIZE.min(size);
     let step = (window / 2).max(1);
     PreparedScale {
-        pixels: pixels.to_vec(),
+        pixels,
         size,
         stride,
         sum,
@@ -113,35 +121,41 @@ fn mean_local_ssim(first: &PreparedScale, second: &PreparedScale) -> f64 {
         if product.len() < required {
             product.resize(required, 0);
         } else {
-            product[..required].fill(0);
-        }
-
-        for y in 1..=size {
-            let mut row_product = 0i64;
-            for x in 1..=size {
-                let src_idx = (y - 1) * size + (x - 1);
-                let a = first.pixels[src_idx] as i64;
-                let b = second.pixels[src_idx] as i64;
-                row_product += a * b;
-                let idx = y * stride + x;
-                product[idx] = product[idx - stride] + row_product;
+            // 第一行和第一列清零即可，其余元素会被下方循环完整覆写。
+            product[..stride].fill(0);
+            for y in 1..=size {
+                product[y * stride] = 0;
             }
         }
 
-        let count = (first.window * first.window) as f64;
+        for y in 1..=size {
+            let mut row_product = 0i32;
+            let src_row = (y - 1) * size;
+            let dst_row = y * stride;
+            let above_row = (y - 1) * stride;
+            for x in 1..=size {
+                let src_idx = src_row + (x - 1);
+                let a = first.pixels[src_idx] as i32;
+                let b = second.pixels[src_idx] as i32;
+                row_product += a * b;
+                product[dst_row + x] = product[above_row + x] + row_product;
+            }
+        }
+
+        let inv_count = 1.0 / (first.window * first.window) as f64;
         let mut total = 0.0;
         let mut windows = 0usize;
         for &y in &first.positions {
             for &x in &first.positions {
-                let mean_a = region(&first.sum, stride, x, y, first.window) / count;
-                let mean_b = region(&second.sum, stride, x, y, first.window) / count;
+                let mean_a = region(&first.sum, stride, x, y, first.window) * inv_count;
+                let mean_b = region(&second.sum, stride, x, y, first.window) * inv_count;
                 let var_a =
-                    (region(&first.square, stride, x, y, first.window) / count - mean_a * mean_a)
+                    (region(&first.square, stride, x, y, first.window) * inv_count - mean_a * mean_a)
                         .max(0.0);
-                let var_b =
-                    (region(&second.square, stride, x, y, first.window) / count - mean_b * mean_b)
-                        .max(0.0);
-                let cov = region(&product, stride, x, y, first.window) / count - mean_a * mean_b;
+                let var_b = (region(&second.square, stride, x, y, first.window) * inv_count
+                    - mean_b * mean_b)
+                    .max(0.0);
+                let cov = region(&product, stride, x, y, first.window) * inv_count - mean_a * mean_b;
                 let lum = (2.0 * mean_a * mean_b + C1) / (mean_a * mean_a + mean_b * mean_b + C1);
                 let str_term = (2.0 * cov + C2) / (var_a + var_b + C2);
                 total += (lum * str_term).clamp(0.0, 1.0);
@@ -157,7 +171,7 @@ fn mean_local_ssim(first: &PreparedScale, second: &PreparedScale) -> f64 {
 }
 
 #[inline]
-fn region(integral: &[i64], stride: usize, x: usize, y: usize, window: usize) -> f64 {
+fn region(integral: &[i32], stride: usize, x: usize, y: usize, window: usize) -> f64 {
     let lt = y * stride + x;
     let rt = lt + window;
     let lb = (y + window) * stride + x;

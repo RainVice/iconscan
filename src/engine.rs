@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,9 @@ use crate::scan::{CancelledError, ExclusionSet, ScannedCandidate, scan_roots};
 const CANDIDATES_PER_RESULT: usize = 100;
 const MIN_CANDIDATE_LIMIT: usize = 500;
 const MAX_CANDIDATE_LIMIT: usize = 2_000;
-const MIN_PREPARED_LRU_SIZE: usize = 16;
+/// 批量参考图精排的分块大小：每块内每个候选图只加载并构建一次 PreparedIcon，
+/// 避免小 LRU 反复抖动，同时把内存峰值严格限制在有界范围内（128 张约 ~70MB）。
+const BATCH_REF_CHUNK_SIZE: usize = 128;
 
 /// 单次搜索运行参数。
 #[derive(Debug, Clone)]
@@ -199,102 +201,37 @@ impl SearchEngine {
         });
         fast_result?;
 
-        // 4. 精排：对每个参考图预计算一次上下文，并在多参考图之间用小型会话 LRU 复用重叠候选的 PreparedIcon。
-        let prepared_lru = PreparedLru::new(MIN_PREPARED_LRU_SIZE.max(options.threads * 4));
+        // 4. 精排：
+        // - 单图模式无共享候选，直接流式并行加载并立即释放（零 LRU 锁竞争）。
+        // - 多图/文件夹模式按参考图分块做“候选在外、参考在内”倒排精排，每块内每个候选只加载和预处理一次。
         let result_limit = if options.max_results == 0 {
             None
         } else {
             Some(options.max_results + 1)
         };
 
-        let mut outcomes = Vec::with_capacity(ref_entries.len());
-        for ((query_path, _, _), collector) in ref_entries.into_iter().zip(collectors.into_iter()) {
-            if self.cancel.load(AtomicOrdering::Relaxed) {
-                return Err(SearchError::Cancelled);
-            }
-            let (ranked, cand_truncated) = collector.into_inner().unwrap().into_sorted();
-            if ranked.is_empty() {
-                outcomes.push(QuerySearchOutcome {
-                    query: query_path.to_string_lossy().into_owned(),
-                    matches: Vec::new(),
-                    has_more: cand_truncated,
-                });
-                continue;
-            }
-
-            let Some(ref_norm) = self.precise_or_none(&query_path, &cache_hits_precise) else {
-                return Err(SearchError::UnreadableQuery(query_path));
-            };
-            let prepared_ref = PreparedIcon::prepare_reference(ref_norm);
-
-            let matches_collector = Mutex::new(BoundedTopK::<RankedMatch>::new(result_limit));
-            let rerank_res: Result<(), SearchError> = pool.install(|| {
-                ranked.par_iter().try_for_each(|item| {
-                    if self.cancel.load(AtomicOrdering::Relaxed) {
-                        return Err(SearchError::Cancelled);
-                    }
-                    let prepared_cand = match prepared_lru.get_or_load(&item.path_sort_key, || {
-                        let norm = self.precise_or_none(&item.candidate.path, &cache_hits_precise)?;
-                        Some(Arc::new(PreparedIcon::prepare_candidate(norm)))
-                    }) {
-                        Some(p) => p,
-                        None => return Ok(()),
-                    };
-
-                    if let Some(scores) = compare_if_accepted(
-                        &prepared_ref,
-                        &prepared_cand,
-                        item.score,
-                        Some(&options.criteria),
-                    ) {
-                        let match_item = MatchItem {
-                            path: item.candidate.path.to_string_lossy().into_owned(),
-                            module: item.candidate.module_name.clone(),
-                            format: item.candidate.format,
-                            similarity: round_score(scores.final_score),
-                            scores: MatchScores {
-                                fast_hash: round_score(item.score),
-                                visual: round_score(scores.visual_score),
-                                gradient: round_score(scores.gradient_score),
-                                edge: round_score(scores.edge_score),
-                                structural: round_score(scores.structural_score),
-                            },
-                        };
-                        let mut guard = matches_collector.lock().unwrap();
-                        guard.offer(RankedMatch {
-                            raw_final: scores.final_score,
-                            path_sort_key: item.path_sort_key.clone(),
-                            item: match_item,
-                        });
-                    }
-                    Ok(())
-                })
-            });
-            rerank_res?;
-
-            let (all_matches, res_truncated) =
-                matches_collector.into_inner().unwrap().into_sorted();
-            let has_more = if options.max_results > 0 {
-                all_matches.len() > options.max_results || cand_truncated || res_truncated
-            } else {
-                false
-            };
-            let visible: Vec<MatchItem> = if options.max_results > 0 {
-                all_matches
-                    .into_iter()
-                    .take(options.max_results)
-                    .map(|m| m.item)
-                    .collect()
-            } else {
-                all_matches.into_iter().map(|m| m.item).collect()
-            };
-
-            outcomes.push(QuerySearchOutcome {
-                query: query_path.to_string_lossy().into_owned(),
-                matches: visible,
-                has_more,
-            });
-        }
+        let outcomes = if ref_entries.len() == 1 {
+            let (query_path, _, _) = ref_entries.into_iter().next().unwrap();
+            let collector = collectors.into_iter().next().unwrap();
+            let outcome = self.rerank_single(
+                &pool,
+                query_path,
+                collector.into_inner().unwrap(),
+                options,
+                result_limit,
+                &cache_hits_precise,
+            )?;
+            vec![outcome]
+        } else {
+            self.rerank_batch(
+                &pool,
+                ref_entries,
+                collectors,
+                options,
+                result_limit,
+                &cache_hits_precise,
+            )?
+        };
 
         let stats = SearchStats {
             scanned_files,
@@ -304,6 +241,201 @@ impl SearchEngine {
             skipped_dirs,
         };
         Ok((outcomes, stats))
+    }
+
+    fn rerank_single(
+        &self,
+        pool: &rayon::ThreadPool,
+        query_path: PathBuf,
+        collector: BoundedTopK<RankedCandidate>,
+        options: &SearchOptions,
+        result_limit: Option<usize>,
+        cache_hits_precise: &AtomicUsize,
+    ) -> Result<QuerySearchOutcome, SearchError> {
+        if self.cancel.load(AtomicOrdering::Relaxed) {
+            return Err(SearchError::Cancelled);
+        }
+        let (ranked, cand_truncated) = collector.into_sorted();
+        if ranked.is_empty() {
+            return Ok(QuerySearchOutcome {
+                query: query_path.to_string_lossy().into_owned(),
+                matches: Vec::new(),
+                has_more: cand_truncated,
+            });
+        }
+
+        let Some(ref_norm) = self.precise_or_none(&query_path, cache_hits_precise) else {
+            return Err(SearchError::UnreadableQuery(query_path));
+        };
+        let prepared_ref = PreparedIcon::prepare_reference(ref_norm);
+
+        let matches_collector = Mutex::new(BoundedTopK::<RankedMatch>::new(result_limit));
+        let rerank_res: Result<(), SearchError> = pool.install(|| {
+            ranked.par_iter().try_for_each(|item| {
+                if self.cancel.load(AtomicOrdering::Relaxed) {
+                    return Err(SearchError::Cancelled);
+                }
+                let Some(norm) = self.precise_or_none(&item.candidate.path, cache_hits_precise)
+                else {
+                    return Ok(());
+                };
+                let prepared_cand = PreparedIcon::prepare_candidate(norm);
+                if let Some(scores) = compare_if_accepted(
+                    &prepared_ref,
+                    &prepared_cand,
+                    item.score,
+                    Some(&options.criteria),
+                ) {
+                    let match_item = build_match_item(&item.candidate, item.score, scores);
+                    let mut guard = matches_collector.lock().unwrap();
+                    guard.offer(RankedMatch {
+                        raw_final: scores.final_score,
+                        path_sort_key: item.path_sort_key.clone(),
+                        item: match_item,
+                    });
+                }
+                Ok(())
+            })
+        });
+        rerank_res?;
+
+        Ok(finalize_outcome(
+            query_path,
+            matches_collector.into_inner().unwrap(),
+            cand_truncated,
+            options.max_results,
+        ))
+    }
+
+    fn rerank_batch(
+        &self,
+        pool: &rayon::ThreadPool,
+        ref_entries: Vec<(PathBuf, String, FastFeatures)>,
+        collectors: Vec<Mutex<BoundedTopK<RankedCandidate>>>,
+        options: &SearchOptions,
+        result_limit: Option<usize>,
+        cache_hits_precise: &AtomicUsize,
+    ) -> Result<Vec<QuerySearchOutcome>, SearchError> {
+        let mut pairs: Vec<(PathBuf, Vec<RankedCandidate>, bool)> = ref_entries
+            .into_iter()
+            .zip(collectors)
+            .map(|((path, _, _), col)| {
+                let (ranked, truncated) = col.into_inner().unwrap().into_sorted();
+                (path, ranked, truncated)
+            })
+            .collect();
+
+        let mut outcomes = Vec::with_capacity(pairs.len());
+        let mut cursor = 0usize;
+        while cursor < pairs.len() {
+            if self.cancel.load(AtomicOrdering::Relaxed) {
+                return Err(SearchError::Cancelled);
+            }
+            let end = (cursor + BATCH_REF_CHUNK_SIZE).min(pairs.len());
+            let chunk_len = end - cursor;
+
+            // 1. 并行预计算本块所有有候选的参考图上下文。
+            let prepared_refs: Vec<Option<PreparedIcon>> = pool.install(|| {
+                (cursor..end)
+                    .into_par_iter()
+                    .map(|idx| {
+                        if self.cancel.load(AtomicOrdering::Relaxed) {
+                            return Err(SearchError::Cancelled);
+                        }
+                        if pairs[idx].1.is_empty() {
+                            return Ok(None);
+                        }
+                        let Some(norm) =
+                            self.precise_or_none(&pairs[idx].0, cache_hits_precise)
+                        else {
+                            return Err(SearchError::UnreadableQuery(pairs[idx].0.clone()));
+                        };
+                        Ok(Some(PreparedIcon::prepare_reference(norm)))
+                    })
+                    .collect::<Result<Vec<_>, SearchError>>()
+            })?;
+
+            // 2. 构建“候选图 -> 涉及的本块参考图列表”倒排表，确保每块内每个候选只加载/预处理一次。
+            struct CandidateBatchWork {
+                path_sort_key: String,
+                candidate: ScannedCandidate,
+                targets: Vec<(usize, f64)>,
+            }
+            let mut work_index: HashMap<String, usize> = HashMap::new();
+            let mut work_items: Vec<CandidateBatchWork> = Vec::new();
+            for local_idx in 0..chunk_len {
+                let ranked = std::mem::take(&mut pairs[cursor + local_idx].1);
+                for item in ranked {
+                    if let Some(&slot) = work_index.get(&item.path_sort_key) {
+                        work_items[slot].targets.push((local_idx, item.score));
+                    } else {
+                        let slot = work_items.len();
+                        work_index.insert(item.path_sort_key.clone(), slot);
+                        work_items.push(CandidateBatchWork {
+                            path_sort_key: item.path_sort_key,
+                            candidate: item.candidate,
+                            targets: vec![(local_idx, item.score)],
+                        });
+                    }
+                }
+            }
+
+            // 3. 并行处理每个唯一候选图，与命中的全部参考图完成精排后立即释放候选内存。
+            let match_collectors: Vec<Mutex<BoundedTopK<RankedMatch>>> = (0..chunk_len)
+                .map(|_| Mutex::new(BoundedTopK::new(result_limit)))
+                .collect();
+
+            let chunk_res: Result<(), SearchError> = pool.install(|| {
+                work_items.par_iter().try_for_each(|work| {
+                    if self.cancel.load(AtomicOrdering::Relaxed) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    let Some(norm) =
+                        self.precise_or_none(&work.candidate.path, cache_hits_precise)
+                    else {
+                        return Ok(());
+                    };
+                    let prepared_cand = PreparedIcon::prepare_candidate(norm);
+                    for &(local_idx, fast_score) in &work.targets {
+                        let Some(prepared_ref) = prepared_refs[local_idx].as_ref() else {
+                            continue;
+                        };
+                        if let Some(scores) = compare_if_accepted(
+                            prepared_ref,
+                            &prepared_cand,
+                            fast_score,
+                            Some(&options.criteria),
+                        ) {
+                            let match_item =
+                                build_match_item(&work.candidate, fast_score, scores);
+                            let mut guard = match_collectors[local_idx].lock().unwrap();
+                            guard.offer(RankedMatch {
+                                raw_final: scores.final_score,
+                                path_sort_key: work.path_sort_key.clone(),
+                                item: match_item,
+                            });
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            chunk_res?;
+
+            for (local_idx, col_mutex) in match_collectors.into_iter().enumerate() {
+                let global_idx = cursor + local_idx;
+                let query_path = std::mem::take(&mut pairs[global_idx].0);
+                let cand_truncated = pairs[global_idx].2;
+                outcomes.push(finalize_outcome(
+                    query_path,
+                    col_mutex.into_inner().unwrap(),
+                    cand_truncated,
+                    options.max_results,
+                ));
+            }
+            cursor = end;
+        }
+
+        Ok(outcomes)
     }
 
     fn fast_features_or_none(
@@ -337,6 +469,54 @@ impl SearchEngine {
             cache_hit_counter.fetch_add(1, AtomicOrdering::Relaxed);
         }
         Some(cached.value)
+    }
+}
+
+fn build_match_item(
+    candidate: &ScannedCandidate,
+    fast_score: f64,
+    scores: crate::process::comparator::PreciseScores,
+) -> MatchItem {
+    MatchItem {
+        path: candidate.path.to_string_lossy().into_owned(),
+        module: candidate.module_name.clone(),
+        format: candidate.format,
+        similarity: round_score(scores.final_score),
+        scores: MatchScores {
+            fast_hash: round_score(fast_score),
+            visual: round_score(scores.visual_score),
+            gradient: round_score(scores.gradient_score),
+            edge: round_score(scores.edge_score),
+            structural: round_score(scores.structural_score),
+        },
+    }
+}
+
+fn finalize_outcome(
+    query_path: PathBuf,
+    collector: BoundedTopK<RankedMatch>,
+    cand_truncated: bool,
+    max_results: usize,
+) -> QuerySearchOutcome {
+    let (all_matches, res_truncated) = collector.into_sorted();
+    let has_more = if max_results > 0 {
+        all_matches.len() > max_results || cand_truncated || res_truncated
+    } else {
+        false
+    };
+    let visible: Vec<MatchItem> = if max_results > 0 {
+        all_matches
+            .into_iter()
+            .take(max_results)
+            .map(|m| m.item)
+            .collect()
+    } else {
+        all_matches.into_iter().map(|m| m.item).collect()
+    };
+    QuerySearchOutcome {
+        query: query_path.to_string_lossy().into_owned(),
+        matches: visible,
+        has_more,
     }
 }
 
@@ -466,64 +646,12 @@ impl<T: ScoredItem> BoundedTopK<T> {
     }
 }
 
-/// 精排阶段小型线程安全 LRU，避免多参考图重叠候选重复解码与构建积分图。
-struct PreparedLru {
-    capacity: usize,
-    inner: Mutex<PreparedLruState>,
-}
-
-struct PreparedLruState {
-    map: HashMap<String, Arc<PreparedIcon>>,
-    order: VecDeque<String>,
-}
-
-impl PreparedLru {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            inner: Mutex::new(PreparedLruState {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-            }),
-        }
-    }
-
-    fn get_or_load<F>(&self, key: &str, loader: F) -> Option<Arc<PreparedIcon>>
-    where
-        F: FnOnce() -> Option<Arc<PreparedIcon>>,
-    {
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if let Some(existing) = guard.map.get(key).cloned() {
-                if let Some(pos) = guard.order.iter().position(|k| k == key) {
-                    guard.order.remove(pos);
-                }
-                guard.order.push_back(key.to_string());
-                return Some(existing);
-            }
-        }
-        let loaded = loader()?;
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(existing) = guard.map.get(key).cloned() {
-            return Some(existing);
-        }
-        if guard.map.len() >= self.capacity
-            && let Some(oldest) = guard.order.pop_front()
-        {
-            guard.map.remove(&oldest);
-        }
-        guard.map.insert(key.to_string(), Arc::clone(&loaded));
-        guard.order.push_back(key.to_string());
-        Some(loaded)
-    }
-}
-
-/// 默认工作线程数：单进程 CLI 下合理利用多核但不盲目开满全部线程。
+/// 默认工作线程数：保留 1 个逻辑核心给宿主机/IDE 响应，充分利用多核（2..=12）。
 pub fn default_thread_count() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    cpus.clamp(2, 6)
+    cpus.saturating_sub(1).clamp(2, 12)
 }
 
 #[cfg(test)]

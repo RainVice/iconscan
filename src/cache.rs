@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -18,6 +18,7 @@ const CACHE_FORMAT_VERSION: u32 = 1;
 const MAX_HASH_BITS: usize = 4096;
 const MAX_NORMALIZED_SIZE: usize = 512;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,14 +64,20 @@ pub fn resolve_cache_root(cli_override: Option<&Path>) -> PathBuf {
     default_cache_root()
 }
 
-/// 为项目根目录生成稳定隔离标识（`p_<sha256前12位>`）。
+/// 全局共享特征缓存目录：缓存键已包含文件规范路径、大小、时间戳与系统文件标识，
+/// 跨 `--project` / `--dir` 及目录列表微调均可安全复用，避免增删单个目录导致全项目缓存失效。
+pub fn shared_cache_dir(cache_root: &Path) -> PathBuf {
+    cache_root.join("shared")
+}
+
+/// 为项目根目录生成稳定标识（`p_<sha256前12位>`）。
 pub fn project_scope_id(project_root: &Path) -> String {
     let canonical = canonical_clean_path(project_root);
     let key = path_key(&canonical);
     format!("p_{}", &sha256_hex(key.as_bytes())[..12])
 }
 
-/// 为显式 `--dir` 集合生成稳定隔离标识（`d_<sha256前12位>`）。
+/// 为显式 `--dir` 集合生成稳定标识（`d_<sha256前12位>`）。
 pub fn dirs_scope_id(dirs: &[PathBuf]) -> String {
     let mut keys: Vec<String> = dirs
         .iter()
@@ -82,16 +89,14 @@ pub fn dirs_scope_id(dirs: &[PathBuf]) -> String {
     format!("d_{}", &sha256_hex(joined.as_bytes())[..12])
 }
 
-/// 计算指定项目作用域在缓存根下的目录。
-pub fn project_cache_dir(cache_root: &Path, project_root: &Path) -> PathBuf {
-    cache_root
-        .join("projects")
-        .join(project_scope_id(project_root))
+/// 返回项目模式使用的缓存目录（统一落入共享特征缓存，实现跨入口复用）。
+pub fn project_cache_dir(cache_root: &Path, _project_root: &Path) -> PathBuf {
+    shared_cache_dir(cache_root)
 }
 
-/// 计算显式目录集合作用域在缓存根下的目录。
-pub fn dirs_cache_dir(cache_root: &Path, dirs: &[PathBuf]) -> PathBuf {
-    cache_root.join("scopes").join(dirs_scope_id(dirs))
+/// 返回显式目录模式使用的缓存目录（统一落入共享特征缓存，增删目录不触发整库失效）。
+pub fn dirs_cache_dir(cache_root: &Path, _dirs: &[PathBuf]) -> PathBuf {
+    shared_cache_dir(cache_root)
 }
 
 /// 特征缓存抽象：支持磁盘缓存与 `--no-cache` 透传模式。
@@ -171,7 +176,7 @@ impl FeatureCache {
     }
 }
 
-/// 按项目/作用域隔离的磁盘特征缓存实现。
+/// 磁盘特征缓存存储实现：使用整块内存缓冲 + 快速 GZIP（level 1），避免逐像素小块 I/O。
 #[derive(Debug, Clone)]
 pub struct FeatureCacheStore {
     root: PathBuf,
@@ -269,28 +274,16 @@ impl FeatureCacheStore {
         producer: F,
     ) -> Option<CachedValue<T>>
     where
-        R: Fn(&mut dyn Read) -> Option<T>,
-        W: Fn(&mut dyn Write, &T) -> std::io::Result<()>,
+        R: Fn(&mut ByteCursor<'_>) -> Option<T>,
+        W: Fn(&mut Vec<u8>, &T),
         F: FnOnce() -> Option<T>,
     {
-        let mut identity = CacheFileIdentity::capture_resolved(canonical)?;
+        let identity = CacheFileIdentity::capture_resolved(canonical)?;
         if let Some(cached) = self.load(&identity, kind, &reader) {
-            let current = CacheFileIdentity::capture_resolved(canonical)?;
-            if current == identity {
-                return Some(CachedValue {
-                    value: cached,
-                    from_cache: true,
-                });
-            }
-            identity = current;
-            if let Some(reloaded) = self.load(&identity, kind, &reader)
-                && CacheFileIdentity::capture_resolved(canonical).as_ref() == Some(&identity)
-            {
-                return Some(CachedValue {
-                    value: reloaded,
-                    from_cache: true,
-                });
-            }
+            return Some(CachedValue {
+                value: cached,
+                from_cache: true,
+            });
         }
 
         let produced = producer()?;
@@ -310,27 +303,14 @@ impl FeatureCacheStore {
         reader: &R,
     ) -> Option<T>
     where
-        R: Fn(&mut dyn Read) -> Option<T>,
+        R: Fn(&mut ByteCursor<'_>) -> Option<T>,
     {
         let path = entry_path(&self.root, identity, kind);
-        if !path.is_file() {
-            return None;
-        }
-        let parsed = (|| -> Option<T> {
-            let file = File::open(&path).ok()?;
-            let mut decoder = GzDecoder::new(BufReader::new(file));
-            let header = read_header(&mut decoder)?;
-            if header.kind != kind || header.identity != *identity {
-                return None;
-            }
-            let value = reader(&mut decoder)?;
-            // 确保没有尾随脏字节。
-            let mut extra = [0u8; 1];
-            if decoder.read(&mut extra).ok()? != 0 {
-                return None;
-            }
-            Some(value)
-        })();
+        let compressed = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        };
+        let parsed = decode_entry_bytes(&compressed, kind, identity, reader);
         if parsed.is_none() {
             let _ = fs::remove_file(&path);
         }
@@ -344,15 +324,34 @@ impl FeatureCacheStore {
         value: &T,
         writer: &W,
     ) where
-        W: Fn(&mut dyn Write, &T) -> std::io::Result<()>,
+        W: Fn(&mut Vec<u8>, &T),
     {
         let target = entry_path(&self.root, identity, kind);
         let Some(parent) = target.parent() else {
             return;
         };
-        if fs::create_dir_all(parent).is_err() {
+
+        let initial_cap = match kind {
+            CacheFeatureKind::Fast => 512,
+            CacheFeatureKind::Precise => 136 * 1024,
+        };
+        let mut raw = Vec::with_capacity(initial_cap);
+        if !write_header(
+            &mut raw,
+            &CacheEntryHeader {
+                kind,
+                identity: identity.clone(),
+            },
+        ) {
             return;
         }
+        writer(&mut raw, value);
+
+        let compressed = match compress_fast(&raw) {
+            Ok(bytes) => bytes,
+            Err(_) => return,
+        };
+
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
             "{}.{}.{}.tmp",
@@ -365,25 +364,31 @@ impl FeatureCacheStore {
         );
         let tmp_path = parent.join(tmp_name);
 
-        let write_ok = (|| -> std::io::Result<()> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
-            write_header(
-                &mut encoder,
-                &CacheEntryHeader {
-                    kind,
-                    identity: identity.clone(),
-                },
-            )?;
-            writer(&mut encoder, value)?;
-            let mut buf = encoder.finish()?;
-            buf.flush()?;
-            Ok(())
-        })()
-        .is_ok();
+        let file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if fs::create_dir_all(parent).is_err() {
+                    return;
+                }
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                {
+                    Ok(f) => f,
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
+        };
+
+        let mut file = file;
+        let write_ok = file.write_all(&compressed).is_ok();
+        drop(file);
 
         if write_ok {
             if fs::rename(&tmp_path, &target).is_err() {
@@ -393,6 +398,44 @@ impl FeatureCacheStore {
             let _ = fs::remove_file(&tmp_path);
         }
     }
+}
+
+fn compress_fast(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), Compression::fast());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
+
+fn decompress_bounded(compressed: &[u8]) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(compressed.len().saturating_mul(4).min(256 * 1024));
+    let mut decoder = GzDecoder::new(compressed).take(MAX_DECOMPRESSED_BYTES + 1);
+    decoder.read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+fn decode_entry_bytes<T, R>(
+    compressed: &[u8],
+    expected_kind: CacheFeatureKind,
+    expected_identity: &CacheFileIdentity,
+    reader: &R,
+) -> Option<T>
+where
+    R: Fn(&mut ByteCursor<'_>) -> Option<T>,
+{
+    let raw = decompress_bounded(compressed)?;
+    let mut cursor = ByteCursor::new(&raw);
+    let header = read_header(&mut cursor)?;
+    if header.kind != expected_kind || header.identity != *expected_identity {
+        return None;
+    }
+    let value = reader(&mut cursor)?;
+    if cursor.remaining() != 0 {
+        return None;
+    }
+    Some(value)
 }
 
 /// 统计整个缓存根目录下的全部作用域缓存。
@@ -408,10 +451,20 @@ pub fn clear_all(cache_root: &Path) -> CacheStats {
     before
 }
 
-/// 优化整个缓存根目录下的全部作用域缓存。
+/// 优化整个缓存根目录下的全部作用域缓存（含共享目录与旧版 `projects/`、`scopes/` 残留）。
 pub fn optimize_all(cache_root: &Path) -> CacheOptimizeResult {
     let _lock = acquire_exclusive_lock(cache_root);
     let mut total = CacheOptimizeResult::default();
+
+    let shared = shared_cache_dir(cache_root);
+    if shared.is_dir() {
+        let part = optimize_dir(&shared, &shared);
+        total.scanned_entries += part.scanned_entries;
+        total.removed_entries += part.removed_entries;
+        total.reclaimed_bytes += part.reclaimed_bytes;
+        let _ = fs::remove_dir(&shared);
+    }
+
     for group in ["projects", "scopes"] {
         let group_dir = cache_root.join(group);
         let Ok(entries) = fs::read_dir(&group_dir) else {
@@ -493,12 +546,14 @@ fn optimize_dir(scope_root: &Path, scan_root: &Path) -> CacheOptimizeResult {
 }
 
 fn is_valid_cache_entry(scope_root: &Path, cache_file: &Path) -> bool {
-    let file = match File::open(cache_file) {
-        Ok(f) => f,
-        Err(_) => return false,
+    let Ok(compressed) = fs::read(cache_file) else {
+        return false;
     };
-    let mut decoder = GzDecoder::new(BufReader::new(file));
-    let Some(header) = read_header(&mut decoder) else {
+    let Some(raw) = decompress_bounded(&compressed) else {
+        return false;
+    };
+    let mut cursor = ByteCursor::new(&raw);
+    let Some(header) = read_header(&mut cursor) else {
         return false;
     };
     let expected = entry_path(scope_root, &header.identity, header.kind);
@@ -510,14 +565,10 @@ fn is_valid_cache_entry(scope_root: &Path, cache_file: &Path) -> bool {
         return false;
     }
     let payload_ok = match header.kind {
-        CacheFeatureKind::Fast => read_fast_features(&mut decoder).is_some(),
-        CacheFeatureKind::Precise => read_normalized_icon(&mut decoder).is_some(),
+        CacheFeatureKind::Fast => read_fast_features(&mut cursor).is_some(),
+        CacheFeatureKind::Precise => read_normalized_icon(&mut cursor).is_some(),
     };
-    if !payload_ok {
-        return false;
-    }
-    let mut extra = [0u8; 1];
-    matches!(decoder.read(&mut extra), Ok(0))
+    payload_ok && cursor.remaining() == 0
 }
 
 fn collect_feature_files(root: &Path) -> Vec<PathBuf> {
@@ -692,176 +743,209 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn write_u8(w: &mut dyn Write, v: u8) -> std::io::Result<()> {
-    w.write_all(&[v])
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
-fn write_u32(w: &mut dyn Write, v: u32) -> std::io::Result<()> {
-    w.write_all(&v.to_be_bytes())
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_u128(&mut self) -> Option<u128> {
+        let b = self.take(16)?;
+        Some(u128::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let len = self.read_u32()? as usize;
+        if len > MAX_STRING_BYTES {
+            return None;
+        }
+        let slice = self.take(len)?;
+        std::str::from_utf8(slice).ok().map(ToString::to_string)
+    }
 }
-fn write_u64(w: &mut dyn Write, v: u64) -> std::io::Result<()> {
-    w.write_all(&v.to_be_bytes())
+
+#[inline]
+fn push_u8(buf: &mut Vec<u8>, v: u8) {
+    buf.push(v);
 }
-fn write_u128(w: &mut dyn Write, v: u128) -> std::io::Result<()> {
-    w.write_all(&v.to_be_bytes())
+
+#[inline]
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_be_bytes());
 }
-fn write_string(w: &mut dyn Write, s: &str) -> std::io::Result<()> {
+
+#[inline]
+fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+#[inline]
+fn push_u128(buf: &mut Vec<u8>, v: u128) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_string(buf: &mut Vec<u8>, s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() > MAX_STRING_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "string too long",
-        ));
+        return false;
     }
-    write_u32(w, bytes.len() as u32)?;
-    w.write_all(bytes)
+    push_u32(buf, bytes.len() as u32);
+    buf.extend_from_slice(bytes);
+    true
 }
 
-fn read_u8(r: &mut dyn Read) -> Option<u8> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b).ok()?;
-    Some(b[0])
-}
-fn read_u32(r: &mut dyn Read) -> Option<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).ok()?;
-    Some(u32::from_be_bytes(b))
-}
-fn read_u64(r: &mut dyn Read) -> Option<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).ok()?;
-    Some(u64::from_be_bytes(b))
-}
-fn read_u128(r: &mut dyn Read) -> Option<u128> {
-    let mut b = [0u8; 16];
-    r.read_exact(&mut b).ok()?;
-    Some(u128::from_be_bytes(b))
-}
-fn read_string(r: &mut dyn Read) -> Option<String> {
-    let len = read_u32(r)? as usize;
-    if len > MAX_STRING_BYTES {
-        return None;
+fn write_header(buf: &mut Vec<u8>, header: &CacheEntryHeader) -> bool {
+    push_u32(buf, CACHE_MAGIC);
+    push_u32(buf, CACHE_FORMAT_VERSION);
+    push_u8(buf, header.kind as u8);
+    if !push_string(buf, &header.identity.normalized_path) {
+        return false;
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    push_u64(buf, header.identity.file_size);
+    push_u128(buf, header.identity.last_modified_nanos);
+    push_u128(buf, header.identity.creation_time_nanos);
+    push_string(buf, &header.identity.file_key)
 }
 
-fn write_header(w: &mut dyn Write, header: &CacheEntryHeader) -> std::io::Result<()> {
-    write_u32(w, CACHE_MAGIC)?;
-    write_u32(w, CACHE_FORMAT_VERSION)?;
-    write_u8(w, header.kind as u8)?;
-    write_string(w, &header.identity.normalized_path)?;
-    write_u64(w, header.identity.file_size)?;
-    write_u128(w, header.identity.last_modified_nanos)?;
-    write_u128(w, header.identity.creation_time_nanos)?;
-    write_string(w, &header.identity.file_key)
-}
-
-fn read_header(r: &mut dyn Read) -> Option<CacheEntryHeader> {
-    if read_u32(r)? != CACHE_MAGIC {
+fn read_header(cursor: &mut ByteCursor<'_>) -> Option<CacheEntryHeader> {
+    if cursor.read_u32()? != CACHE_MAGIC {
         return None;
     }
-    if read_u32(r)? != CACHE_FORMAT_VERSION {
+    if cursor.read_u32()? != CACHE_FORMAT_VERSION {
         return None;
     }
-    let kind = CacheFeatureKind::from_id(read_u8(r)?)?;
+    let kind = CacheFeatureKind::from_id(cursor.read_u8()?)?;
     let identity = CacheFileIdentity {
-        normalized_path: read_string(r)?,
-        file_size: read_u64(r)?,
-        last_modified_nanos: read_u128(r)?,
-        creation_time_nanos: read_u128(r)?,
-        file_key: read_string(r)?,
+        normalized_path: cursor.read_string()?,
+        file_size: cursor.read_u64()?,
+        last_modified_nanos: cursor.read_u128()?,
+        creation_time_nanos: cursor.read_u128()?,
+        file_key: cursor.read_string()?,
     };
     Some(CacheEntryHeader { kind, identity })
 }
 
-fn write_hash(w: &mut dyn Write, hash: &BinaryHash) -> std::io::Result<()> {
-    write_u32(w, hash.bit_resolution() as u32)?;
-    write_u32(w, hash.words().len() as u32)?;
+fn write_hash(buf: &mut Vec<u8>, hash: &BinaryHash) {
+    push_u32(buf, hash.bit_resolution() as u32);
+    push_u32(buf, hash.words().len() as u32);
     for &word in hash.words() {
-        write_u64(w, word)?;
+        push_u64(buf, word);
     }
-    Ok(())
 }
 
-fn read_hash(r: &mut dyn Read) -> Option<BinaryHash> {
-    let bits = read_u32(r)? as usize;
+fn read_hash(cursor: &mut ByteCursor<'_>) -> Option<BinaryHash> {
+    let bits = cursor.read_u32()? as usize;
     if bits == 0 || bits > MAX_HASH_BITS {
         return None;
     }
     let expected_words = bits.div_ceil(64);
-    let word_count = read_u32(r)? as usize;
+    let word_count = cursor.read_u32()? as usize;
     if word_count != expected_words {
         return None;
     }
     let mut words = Vec::with_capacity(word_count);
     for _ in 0..word_count {
-        words.push(read_u64(r)?);
+        words.push(cursor.read_u64()?);
     }
     BinaryHash::from_words(words, bits)
 }
 
-fn write_fast_features(w: &mut dyn Write, f: &FastFeatures) -> std::io::Result<()> {
-    write_u32(w, f.width)?;
-    write_u32(w, f.height)?;
-    write_hash(w, &f.light_perceptual_hash)?;
-    write_hash(w, &f.dark_perceptual_hash)?;
-    write_hash(w, &f.structure_perceptual_hash)?;
-    write_hash(w, &f.structure_difference_hash)
+fn write_fast_features(buf: &mut Vec<u8>, f: &FastFeatures) {
+    push_u32(buf, f.width);
+    push_u32(buf, f.height);
+    write_hash(buf, &f.light_perceptual_hash);
+    write_hash(buf, &f.dark_perceptual_hash);
+    write_hash(buf, &f.structure_perceptual_hash);
+    write_hash(buf, &f.structure_difference_hash);
 }
 
-fn read_fast_features(r: &mut dyn Read) -> Option<FastFeatures> {
-    let width = read_u32(r)?;
-    let height = read_u32(r)?;
+fn read_fast_features(cursor: &mut ByteCursor<'_>) -> Option<FastFeatures> {
+    let width = cursor.read_u32()?;
+    let height = cursor.read_u32()?;
     if width == 0 || height == 0 {
         return None;
     }
     Some(FastFeatures {
-        light_perceptual_hash: read_hash(r)?,
-        dark_perceptual_hash: read_hash(r)?,
-        structure_perceptual_hash: read_hash(r)?,
-        structure_difference_hash: read_hash(r)?,
+        light_perceptual_hash: read_hash(cursor)?,
+        dark_perceptual_hash: read_hash(cursor)?,
+        structure_perceptual_hash: read_hash(cursor)?,
+        structure_difference_hash: read_hash(cursor)?,
         width,
         height,
     })
 }
 
-fn write_normalized_icon(w: &mut dyn Write, icon: &NormalizedIcon) -> std::io::Result<()> {
-    write_u32(w, icon.size as u32)?;
-    write_u32(w, icon.source_width)?;
-    write_u32(w, icon.source_height)?;
+fn write_normalized_icon(buf: &mut Vec<u8>, icon: &NormalizedIcon) {
+    push_u32(buf, icon.size as u32);
+    push_u32(buf, icon.source_width);
+    push_u32(buf, icon.source_height);
+    buf.reserve(icon.rgba.len() * 4 + icon.light_luma.len() * 4);
     for &px in &icon.rgba {
-        write_u32(w, px)?;
+        buf.extend_from_slice(&px.to_be_bytes());
     }
-    w.write_all(&icon.light_luma)?;
-    w.write_all(&icon.dark_luma)?;
-    w.write_all(&icon.structure)?;
-    w.write_all(&icon.alpha_mask)
+    buf.extend_from_slice(&icon.light_luma);
+    buf.extend_from_slice(&icon.dark_luma);
+    buf.extend_from_slice(&icon.structure);
+    buf.extend_from_slice(&icon.alpha_mask);
 }
 
-fn read_normalized_icon(r: &mut dyn Read) -> Option<NormalizedIcon> {
-    let size = read_u32(r)? as usize;
+fn read_normalized_icon(cursor: &mut ByteCursor<'_>) -> Option<NormalizedIcon> {
+    let size = cursor.read_u32()? as usize;
     if size == 0 || size > MAX_NORMALIZED_SIZE {
         return None;
     }
-    let source_width = read_u32(r)?;
-    let source_height = read_u32(r)?;
+    let source_width = cursor.read_u32()?;
+    let source_height = cursor.read_u32()?;
     if source_width == 0 || source_height == 0 {
         return None;
     }
     let pixel_count = size.checked_mul(size)?;
+    let rgba_bytes = cursor.take(pixel_count.checked_mul(4)?)?;
     let mut rgba = Vec::with_capacity(pixel_count);
-    for _ in 0..pixel_count {
-        rgba.push(read_u32(r)?);
+    for chunk in rgba_bytes.chunks_exact(4) {
+        rgba.push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
-    let mut light_luma = vec![0u8; pixel_count];
-    let mut dark_luma = vec![0u8; pixel_count];
-    let mut structure = vec![0u8; pixel_count];
-    let mut alpha_mask = vec![0u8; pixel_count];
-    r.read_exact(&mut light_luma).ok()?;
-    r.read_exact(&mut dark_luma).ok()?;
-    r.read_exact(&mut structure).ok()?;
-    r.read_exact(&mut alpha_mask).ok()?;
+    let light_luma = cursor.take(pixel_count)?.to_vec();
+    let dark_luma = cursor.take(pixel_count)?.to_vec();
+    let structure = cursor.take(pixel_count)?.to_vec();
+    let alpha_mask = cursor.take(pixel_count)?.to_vec();
 
     Some(NormalizedIcon {
         rgba,
@@ -984,5 +1068,14 @@ mod tests {
     #[test]
     fn default_cache_root_lives_inside_system_temp_dir() {
         assert_eq!(default_cache_root(), std::env::temp_dir().join("ics-cache"));
+    }
+
+    #[test]
+    fn project_and_dirs_scopes_share_feature_cache_directory() {
+        let root = Path::new("/tmp/ics-cache-test");
+        let proj = project_cache_dir(root, Path::new("/repo"));
+        let dirs = dirs_cache_dir(root, &[PathBuf::from("/repo/app/res")]);
+        assert_eq!(proj, shared_cache_dir(root));
+        assert_eq!(dirs, shared_cache_dir(root));
     }
 }
